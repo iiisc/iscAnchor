@@ -1,0 +1,7 @@
+## Interface: 16001
+## Title: isc_ElvUi_Anchor
+## Notes: Anchor ElvUI elements to each other so they move as a group.
+## Version: 1.0.0
+## RequiredDeps: ElvUI
+
+isc_ElvUi_Anchor.lua
