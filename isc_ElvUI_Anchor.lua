@@ -3,18 +3,37 @@ local E, _, _, P = unpack(ElvUI)
 local ACH = E.Libs.ACH
 local Sticky = E.Libs.SimpleSticky
 
-local next, format, sort, concat, tinsert = next, format, sort, table.concat, tinsert
+local next, type, format, sort, concat, tinsert = next, type, format, sort, table.concat, tinsert
+local UIParent, CreateFrame, IsShiftKeyDown = UIParent, CreateFrame, IsShiftKeyDown
+local min, max = math.min, math.max
 
--- Only the relationships are stored ([child] = parent, by mover name). Positions stay in
--- E.db.movers as normal screen positions, so the layout survives without this addon.
+-- [child mover name] = { parent = mover name, point, relativePoint, x, y }. Linked movers are
+-- anchored directly to their parent, so the offsets also hold when either one changes size.
+-- E.db.movers still gets normal screen positions, so the layout survives without this addon.
 P.iscAnchorLinks = {}
 
 -- Without this ElvUI drops the links when a profile is exported or shared.
 E:GetModule('Distributor').GeneratedKeys.profile.iscAnchorLinks = true
 
+local function GetMover(name)
+	local holder = E:GetMoverHolder(name)
+	return holder and holder.mover
+end
+
+local function GetParent(name)
+	local link = E.db.iscAnchorLinks[name]
+	local parent = link and GetMover(link.parent)
+	if parent then return parent, link end
+end
+
+local function GetRoot(mover)
+	local parent = GetParent(mover.name)
+	return parent and GetRoot(parent) or mover
+end
+
 local function CollectLinked(name, found)
-	for child, parent in next, E.db.iscAnchorLinks do
-		if parent == name and not found[child] then
+	for child, link in next, E.db.iscAnchorLinks do
+		if link.parent == name and not found[child] then
 			found[child] = true
 			CollectLinked(child, found)
 		end
@@ -23,87 +42,217 @@ local function CollectLinked(name, found)
 	return found
 end
 
-local function GetFollowers(name)
-	local followers = {}
-	for child in next, CollectLinked(name, {}) do
-		local holder = E.CreatedMovers[child] -- nil while the element is disabled
-		if holder then followers[holder.mover] = true end
+-- Returns the group as a set of movers, or nil when the mover isn't linked to anything.
+local function GetGroup(mover)
+	local root = GetRoot(mover)
+	local group = { [root] = true }
+	for name in next, CollectLinked(root.name, {}) do
+		local member = GetMover(name)
+		if member then group[member] = true end
 	end
 
-	return followers
+	if next(group, next(group)) then return group end
 end
 
-local function PlaceAndSave(mover, nudgeX, nudgeY)
+local function ScreenPoint(mover, nudgeX, nudgeY)
 	local x, y, point = E:CalculateMoverPoints(mover, nudgeX, nudgeY)
+	return point, E:Round(x), E:Round(y)
+end
+
+-- [mover] = the mover it is anchored to. Differs from the links during a profile switch.
+local attached = {}
+
+local function Pin(mover, nudgeX, nudgeY)
+	local point, x, y = ScreenPoint(mover, nudgeX, nudgeY)
 	mover:ClearAllPoints()
 	mover:SetPoint(point, UIParent, point, x, y)
-	E:SaveMoverPosition(mover.name)
+	attached[mover] = nil
 end
 
-local dragging = {} -- [dragged mover] = followers currently anchored to it
+-- Goes through the parents first: SetPoint errors on circular anchors, and a parent can still be
+-- anchored to this mover by ElvUI's default layout, a drag or the previous profile.
+local function Attach(mover)
+	local parent, link = GetParent(mover.name)
+	if not parent then return end
 
-hooksecurefunc(Sticky, 'StartMoving', function(_, mover)
-	local followers = GetFollowers(mover.name)
-	if not next(followers) then return end
-
-	-- An unmoved mover can still be anchored to one of its followers by ElvUI's default
-	-- layout, which would make the anchoring below circular.
-	local x, y = mover:GetCenter()
-	mover:ClearAllPoints()
-	mover:SetPoint('CENTER', UIParent, 'BOTTOMLEFT', x, y)
-
-	for follower in next, followers do
-		local fx, fy = follower:GetCenter()
-		follower:ClearAllPoints()
-		follower:SetPoint('CENTER', mover, 'CENTER', fx - x, fy - y)
+	if GetParent(parent.name) then
+		Attach(parent)
+	else
+		local _, relativeTo = parent:GetPoint()
+		if relativeTo ~= UIParent and relativeTo ~= E.UIParent and parent:GetCenter() then
+			Pin(parent)
+		end
 	end
 
-	-- Followers keep a constant distance, so snapping to them would never let go.
+	mover:ClearAllPoints()
+	mover:SetPoint(link.point, parent, link.relativePoint, link.x, link.y)
+	attached[mover] = parent
+end
+
+-- Turns the anchors between the mover and its root around, so the group hangs off the mover.
+local function LeadGroup(mover)
+	Pin(mover)
+
+	local parent, link = GetParent(mover.name)
+	while parent do
+		parent:ClearAllPoints()
+		parent:SetPoint(link.relativePoint, mover, link.point, -link.x, -link.y)
+
+		mover = parent
+		parent, link = GetParent(mover.name)
+	end
+
+	return mover
+end
+
+local function SaveGroup(mover)
+	if not E.db.movers then E.db.movers = {} end
+
+	for member in next, GetGroup(mover) or { [mover] = true } do
+		local point, x, y = ScreenPoint(member)
+		E.db.movers[member.name] = format('%s,UIParent,%s,%d,%d', point, point, x, y)
+
+		if member.postdrag then
+			member.postdrag(member, E:GetScreenQuadrant(member))
+		end
+	end
+end
+
+hooksecurefunc(Sticky, 'StartMoving', function(_, mover)
+	local group = GetGroup(mover)
+	if not group then return end
+
+	LeadGroup(mover)
+
+	-- The group keeps a constant distance, so snapping to its members would never let go.
 	local info = Sticky.data[mover]
 	if info.frameList then
 		local snapTo = {}
 		for _, frame in next, info.frameList do
-			if not followers[frame] then tinsert(snapTo, frame) end
+			if not group[frame] then tinsert(snapTo, frame) end
 		end
 		info.frameList = snapTo
 	end
-
-	dragging[mover] = followers
 end)
 
-hooksecurefunc(Sticky, 'StopMoving', function(_, mover)
-	local followers = dragging[mover]
-	if not followers then return end
+-- ElvUI ends both dragging and nudging by saving the moved element's new position.
+hooksecurefunc(E, 'SaveMoverPosition', function(_, name)
+	local mover = GetMover(name)
+	if not mover or not GetGroup(mover) then return end
 
-	dragging[mover] = nil
+	Pin(LeadGroup(mover))
+	Attach(mover)
+	SaveGroup(mover)
+end)
 
-	-- Saved positions are rounded. Apply that to the parent before reading the followers,
-	-- otherwise each is rounded on its own and the group drifts apart over time.
-	PlaceAndSave(mover)
-	E:SetMoverPoints(mover.name)
+-- Wrapped rather than hooked: ElvUI places the mover by its default anchor when it has no saved
+-- position, which errors if that anchor depends on a child that is still attached to the mover.
+local SetMoverPoints = E.SetMoverPoints
+function E:SetMoverPoints(name, ...)
+	local holder = E.CreatedMovers[name]
+	if not holder then return end
 
-	for follower in next, followers do
-		PlaceAndSave(follower)
-		if follower.postdrag then
-			follower.postdrag(follower, E:GetScreenQuadrant(follower))
+	for child, parent in next, attached do
+		if parent == holder.mover then
+			if child:GetCenter() then
+				Pin(child)
+			else
+				child:ClearAllPoints()
+				attached[child] = nil
+			end
 		end
 	end
-end)
 
-hooksecurefunc(E, 'NudgeMover', function(_, nudgeX, nudgeY)
-	local mover = E.MoverNudgeFrame.child
-	if not mover or Sticky.data[mover] then return end
+	SetMoverPoints(self, name, ...)
+	attached[holder.mover] = nil
 
-	for follower in next, GetFollowers(mover.name) do
-		PlaceAndSave(follower, nudgeX, nudgeY)
+	Attach(holder.mover)
+	for child, link in next, E.db.iscAnchorLinks do
+		local mover = link.parent == name and GetMover(child)
+		if mover then Attach(mover) end
 	end
+end
+
+local function Highlight(mover)
+	mover:GetScript('OnShow')(mover, 0.3, 1, 0.3)
+
+	-- ElvUI dims everything except the hovered mover.
+	if mover:IsShown() then
+		E:UIFrameFadeIn(mover, 0.2, mover:GetAlpha(), 1)
+	end
+end
+
+-- Without a color, ElvUI's OnShow restores the normal one.
+local function RemoveHighlight(mover)
+	mover:GetScript('OnShow')(mover)
+end
+
+local function ForEachMember(mover, func)
+	for member in next, GetGroup(mover) or {} do func(member) end
+end
+
+hooksecurefunc(E, 'CreateMover', function(_, _, name)
+	local mover = GetMover(name)
+	if not mover or mover.iscAnchorHooked then return end
+
+	mover.iscAnchorHooked = true
+	mover:HookScript('OnEnter', function() ForEachMember(mover, Highlight) end)
+	mover:HookScript('OnLeave', function() ForEachMember(mover, RemoveHighlight) end)
 end)
+
+local function PointPosition(frame, point)
+	local x, y = frame:GetCenter()
+	if point:find('LEFT') then x = frame:GetLeft() elseif point:find('RIGHT') then x = frame:GetRight() end
+	if point:find('TOP') then y = frame:GetTop() elseif point:find('BOTTOM') then y = frame:GetBottom() end
+
+	return x, y
+end
+
+-- The offsets are taken from the current positions, so nothing jumps.
+local function CreateLink(mover, parent, point, relativePoint)
+	local x, y = PointPosition(mover, point)
+	local px, py = PointPosition(parent, relativePoint)
+
+	return { parent = parent.name, point = point, relativePoint = relativePoint, x = E:Round(x - px), y = E:Round(y - py) }
+end
+
+local function FacingPoints(mover, parent)
+	local x, y = mover:GetCenter()
+	if y > parent:GetTop() then return 'BOTTOM', 'TOP' end
+	if y < parent:GetBottom() then return 'TOP', 'BOTTOM' end
+	if x > parent:GetRight() then return 'LEFT', 'RIGHT' end
+	if x < parent:GetLeft() then return 'RIGHT', 'LEFT' end
+
+	return 'CENTER', 'CENTER'
+end
+
+-- Version 1.0 stored only the parent's name.
+local function MigrateLinks()
+	for child, link in next, E.db.iscAnchorLinks do
+		if type(link) == 'string' then
+			local mover, parent = GetMover(child), GetMover(link)
+			if mover and parent then
+				E.db.iscAnchorLinks[child] = CreateLink(mover, parent, FacingPoints(mover, parent))
+				Attach(mover)
+			end
+		end
+	end
+end
+hooksecurefunc(E, 'LoadMovers', MigrateLinks)
+hooksecurefunc(E, 'UpdateEnd', MigrateLinks) -- profile switch
 
 local selected
+local preview -- the preview widget currently on the options page
+
+local POINTS = {
+	TOPLEFT = 'Top Left', TOP = 'Top', TOPRIGHT = 'Top Right',
+	LEFT = 'Left', CENTER = 'Center', RIGHT = 'Right',
+	BOTTOMLEFT = 'Bottom Left', BOTTOM = 'Bottom', BOTTOMRIGHT = 'Bottom Right',
+}
 
 local function DisplayName(name)
-	local holder = E:GetMoverHolder(name)
-	return holder and holder.mover.textString or name
+	local mover = GetMover(name)
+	return mover and mover.textString or name
 end
 
 local function ElementValues()
@@ -128,24 +277,226 @@ end
 
 local function LinkList()
 	local lines = {}
-	for child, parent in next, E.db.iscAnchorLinks do
-		tinsert(lines, format('%s  |cff1784d1>|r  %s', DisplayName(child), DisplayName(parent)))
+	for child, link in next, E.db.iscAnchorLinks do
+		if type(link) == 'table' then
+			tinsert(lines, format('%s (%s)  |cff1784d1>|r  %s (%s)  X %d, Y %d', DisplayName(child), POINTS[link.point], DisplayName(link.parent), POINTS[link.relativePoint], link.x, link.y))
+		end
 	end
 	sort(lines)
 
 	return #lines > 0 and concat(lines, '\n') or 'No elements are linked.'
 end
 
+local function SetLink(link)
+	local mover = GetMover(selected)
+	E.db.iscAnchorLinks[selected] = link
+	Attach(mover)
+	SaveGroup(mover)
+end
+
+local function SetParent(_, name)
+	local mover, parent = GetMover(selected), GetMover(name)
+	SetLink(CreateLink(mover, parent, FacingPoints(mover, parent)))
+end
+
+local function Unlink()
+	local mover = GetMover(selected)
+	E.db.iscAnchorLinks[selected] = nil
+	if mover then
+		Pin(mover)
+		SaveGroup(mover)
+	end
+end
+
+local function NotLinked()
+	return not (selected and GetParent(selected))
+end
+
+local function GetLinkValue(info)
+	local link = selected and E.db.iscAnchorLinks[selected]
+	return link and link[info[#info]]
+end
+
+local function SetPointValue(info, value)
+	local parent, link = GetParent(selected)
+	link[info[#info]] = value
+	SetLink(CreateLink(GetMover(selected), parent, link.point, link.relativePoint))
+end
+
+local function SetOffset(info, value)
+	local _, link = GetParent(selected)
+	link[info[#info]] = value
+	SetLink(link)
+
+	-- Dragging a slider doesn't rebuild the page until the mouse is released.
+	if preview then preview:Draw() end
+end
+
+local function NudgeSelected(x, y)
+	if IsShiftKeyDown() then x, y = x * 10, y * 10 end
+
+	local parent, link = GetParent(selected)
+	if parent then
+		link.x, link.y = link.x + x, link.y + y
+		SetLink(link)
+	else
+		-- Everything hangs off the root, so moving it alone means shifting its children back.
+		local root = GetMover(selected)
+		Pin(root, x, y)
+
+		for child, childLink in next, E.db.iscAnchorLinks do
+			if childLink.parent == selected then
+				childLink.x, childLink.y = childLink.x - x, childLink.y - y
+				local mover = GetMover(child)
+				if mover then Attach(mover) end
+			end
+		end
+		SaveGroup(root)
+	end
+
+	E:RefreshGUI()
+end
+
+local PREVIEW_HEIGHT, PREVIEW_PADDING, ARROWS_WIDTH = 220, 10, 90
+
+local function SelectBox(box)
+	selected = box.name
+	E:RefreshGUI()
+end
+
+local function GetBox(widget, index)
+	local box = widget.boxes[index]
+	if not box then
+		box = CreateFrame('Button', nil, widget.frame)
+		box:SetTemplate('Transparent')
+		box:SetScript('OnClick', SelectBox)
+		box.text = box:CreateFontString(nil, 'OVERLAY')
+		box.text:FontTemplate(nil, 10)
+		box.text:SetAllPoints()
+		box.text:SetWordWrap(false)
+		widget.boxes[index] = box
+	end
+
+	return box
+end
+
+local previewMethods = {
+	OnAcquire = function(self)
+		preview = self
+		self:SetHeight(PREVIEW_HEIGHT)
+	end,
+	OnRelease = function(self)
+		if preview == self then preview = nil end
+	end,
+	OnWidthSet = function(self, width)
+		self.previewWidth = width
+		self:Draw()
+	end,
+	-- AceConfigDialog calls these on every description control.
+	SetText = function(self, text) self.message:SetText(text) end,
+	SetFontObject = function() end,
+
+	Draw = function(self)
+		for _, box in next, self.boxes do box:Hide() end
+
+		local mover = selected and GetMover(selected)
+		local group = mover and GetGroup(mover)
+		self.message:SetShown(not group)
+		self.arrows:SetShown(group ~= nil)
+		if not group or not self.previewWidth then return end
+
+		local members, left, right, bottom, top = {}, math.huge, -math.huge, math.huge, -math.huge
+		for member in next, group do
+			-- Disabled elements are missing from CreatedMovers.
+			if E.CreatedMovers[member.name] and member:GetCenter() then
+				tinsert(members, member)
+				left, right = min(left, member:GetLeft()), max(right, member:GetRight())
+				bottom, top = min(bottom, member:GetBottom()), max(top, member:GetTop())
+			end
+		end
+		if #members == 0 then return end
+
+		local width, height = self.previewWidth - ARROWS_WIDTH - PREVIEW_PADDING * 2, PREVIEW_HEIGHT - PREVIEW_PADDING * 2
+		local scale = min(width / max(right - left, 1), height / max(top - bottom, 1), 1)
+		local offsetX = PREVIEW_PADDING + (width - (right - left) * scale) / 2
+		local offsetY = PREVIEW_PADDING + (height - (top - bottom) * scale) / 2
+
+		for index, member in next, members do
+			local box = GetBox(self, index)
+			local isSelected = member.name == selected
+			box.name = member.name
+			box.text:SetText(DisplayName(member.name))
+			box:SetSize(max(member:GetWidth() * scale, 1), max(member:GetHeight() * scale, 1))
+			box:ClearAllPoints()
+			box:SetPoint('BOTTOMLEFT', self.frame, 'BOTTOMLEFT', offsetX + (member:GetLeft() - left) * scale, offsetY + (member:GetBottom() - bottom) * scale)
+			box:SetFrameLevel(self.frame:GetFrameLevel() + (isSelected and 3 or 1))
+
+			local r, g, b = 0.6, 0.6, 0.6
+			if isSelected then r, g, b = 0.3, 1, 0.3 end
+			box:SetBackdropBorderColor(r, g, b)
+			box.text:SetTextColor(r, g, b)
+			box:Show()
+		end
+	end,
+}
+
+local function CreateArrow(arrows, direction, x, y)
+	local button = CreateFrame('Button', nil, arrows)
+	E:GetModule('Skins'):HandleNextPrevButton(button, direction)
+	button:SetSize(22, 22)
+	button:SetPoint('CENTER', arrows, 'CENTER', x * 24, y * 24)
+	button:SetScript('OnClick', function() NudgeSelected(x, y) end)
+end
+
+E.Libs.AceGUI:RegisterWidgetType('iscAnchorPreview', function()
+	local frame = CreateFrame('Frame', nil, UIParent)
+	frame:SetTemplate('Transparent')
+	frame:Hide()
+
+	local message = frame:CreateFontString(nil, 'OVERLAY')
+	message:FontTemplate()
+	message:SetPoint('CENTER')
+
+	local arrows = CreateFrame('Frame', nil, frame)
+	arrows:SetSize(ARROWS_WIDTH, PREVIEW_HEIGHT)
+	arrows:SetPoint('RIGHT')
+	CreateArrow(arrows, 'up', 0, 1)
+	CreateArrow(arrows, 'down', 0, -1)
+	CreateArrow(arrows, 'left', -1, 0)
+	CreateArrow(arrows, 'right', 1, 0)
+
+	local widget = { type = 'iscAnchorPreview', frame = frame, message = message, arrows = arrows, boxes = {} }
+	for name, method in next, previewMethods do widget[name] = method end
+
+	return E.Libs.AceGUI:RegisterAsWidget(widget)
+end, 1)
+
 E.Libs.EP:RegisterPlugin(addonName, function()
 	local group = ACH:Group('isc Anchor')
 	E.Options.args.iscAnchor = group
 
+	local offsetRange = { softMin = -200, softMax = 200, min = -4000, max = 4000, step = 1 }
+
 	group.args.header = ACH:Header('isc Anchor', 1)
-	group.args.help = ACH:Description('Anchor one element to another. Moving an element in Toggle Anchors also moves everything anchored to it. Moving an anchored element on its own only changes its distance to the group.', 2, 'medium')
+	group.args.help = ACH:Description('Link elements into a group. Moving any element of the group in Toggle Anchors moves the whole group. Hovering an element there highlights its group in green. The distance between linked elements is set here.', 2, 'medium')
 	group.args.element = ACH:Select('Element', nil, 3, ElementValues, nil, nil, function() return selected end, function(_, value) selected = value end, nil, nil, true)
-	group.args.parent = ACH:Select('Anchor To', nil, 4, ParentValues, nil, nil, function() return selected and E.db.iscAnchorLinks[selected] end, function(_, value) E.db.iscAnchorLinks[selected] = value end, function() return not selected end, nil, true)
-	group.args.unlink = ACH:Execute('Unlink', nil, 5, function() E.db.iscAnchorLinks[selected] = nil end, nil, nil, nil, nil, nil, function() return not (selected and E.db.iscAnchorLinks[selected]) end)
-	group.args.links = ACH:Group('Current Links', nil, 6)
+	group.args.parent = ACH:Select('Anchor To', nil, 4, ParentValues, nil, nil, GetLinkValue, SetParent, function() return not (selected and E.CreatedMovers[selected]) end, nil, true)
+	group.args.unlink = ACH:Execute('Unlink', nil, 5, Unlink, nil, nil, nil, nil, nil, function() return not (selected and E.db.iscAnchorLinks[selected]) end)
+
+	group.args.offsets = ACH:Group('Position', nil, 6, nil, nil, nil, NotLinked)
+	group.args.offsets.inline = true
+	group.args.offsets.args.point = ACH:Select('Anchor Point', 'The point on the selected element. Changing it keeps the element in place and recalculates the offsets.', 1, POINTS, nil, nil, GetLinkValue, SetPointValue)
+	group.args.offsets.args.relativePoint = ACH:Select('Attach To Point', 'The point on the element it is anchored to. Changing it keeps the element in place and recalculates the offsets.', 2, POINTS, nil, nil, GetLinkValue, SetPointValue)
+	group.args.offsets.args.x = ACH:Range('X-Offset', nil, 3, offsetRange, nil, GetLinkValue, SetOffset)
+	group.args.offsets.args.y = ACH:Range('Y-Offset', nil, 4, offsetRange, nil, GetLinkValue, SetOffset)
+
+	group.args.preview = ACH:Group('Preview', nil, 7)
+	group.args.preview.inline = true
+	group.args.preview.args.help = ACH:Description('Click an element to select it, then use the arrows to nudge it relative to the element it is anchored to. Hold Shift to nudge by 10.', 1, 'medium')
+	group.args.preview.args.frame = ACH:Description('Select a linked element to preview its group.', 2)
+	group.args.preview.args.frame.dialogControl = 'iscAnchorPreview'
+
+	group.args.links = ACH:Group('Current Links', nil, 8)
 	group.args.links.inline = true
 	group.args.links.args.list = ACH:Description(LinkList, 1, 'medium')
 end)

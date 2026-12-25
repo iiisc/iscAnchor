@@ -1,7 +1,7 @@
 ## Interface: 16001
 ## Title: isc_ElvUI_Anchor
-## Notes: Anchor ElvUI elements to each other so they move as a group.
-## Version: 1.0.0
+## Notes: Link ElvUI elements into groups that move together at fixed offsets.
+## Version: 1.1.0
 ## RequiredDeps: ElvUI
 
 isc_ElvUI_Anchor.lua
