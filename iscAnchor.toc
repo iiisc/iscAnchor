@@ -1,0 +1,11 @@
+## Interface: 16001
+## Title: iscAnchor
+## Notes: Link ElvUI elements or Blizzard Edit Mode frames into groups that move together at fixed offsets.
+## Version: 1.3.0
+## OptionalDeps: ElvUI
+## SavedVariables: iscAnchorDB
+## SavedVariablesPerCharacter: iscAnchorCharDB
+
+ElvUI.lua
+EditMode\Core.lua
+EditMode\Panel.lua
