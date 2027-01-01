@@ -1,5 +1,3 @@
-if ElvUI then return end
-
 local _, ns = ...
 
 local next, format, sort, tonumber, max = next, format, sort, tonumber, math.max
@@ -82,7 +80,7 @@ local function SetOverlay(name, r, g, b)
 		overlays[name] = overlay
 	end
 	overlay.fill:SetColorTexture(r, g, b, 0.35)
-	overlay:SetShown(frame.Selection:IsShown())
+	overlay:SetShown(frame.Selection:IsVisible())
 end
 
 local function UpdateOverlays()
@@ -101,7 +99,10 @@ local function UpdateOverlays()
 	end
 end
 
+-- Runs after Edit Mode's own handler, which has then opened its dialog. Clicks are what counts, since
+-- Edit Mode does nothing when the clicked frame is already selected, and never selects the extras.
 function ns.HookSelection(name, selection)
+	selection:HookScript('OnMouseDown', function() ns.Select(name) end)
 	selection:HookScript('OnEnter', function()
 		hovered = name
 		UpdateOverlays()
@@ -165,7 +166,7 @@ local function GenerateParentMenu(_, root)
 
 	local blocked = ns.CollectLinked(selected, { [selected] = true })
 	for _, name in ipairs(SortedByDisplayName(ns.frames)) do
-		if not blocked[name] then root:CreateRadio(ns.DisplayName(name), IsSelected, SetSelected, name) end
+		if not blocked[name] and ns.CanLink(name) then root:CreateRadio(ns.DisplayName(name), IsSelected, SetSelected, name) end
 	end
 end
 
@@ -276,7 +277,12 @@ local function CreatePanel()
 	panel:SetClampedToScreen(true)
 	panel:EnableMouse(true)
 	panel:Hide()
+	panel:SetScript('OnHide', function()
+		linking = nil
+		UpdateOverlays()
+	end)
 	CreateFrame('Frame', nil, panel, 'DialogBorderTranslucentTemplate')
+	CreateFrame('Button', nil, panel, 'UIPanelCloseButton'):SetPoint('TOPRIGHT')
 
 	panel.title = panel:CreateFontString(nil, 'ARTWORK', 'GameFontHighlightLarge')
 	panel.title:SetPoint('TOP', 0, -15)
@@ -357,37 +363,42 @@ function ns.Refresh()
 	UpdateList()
 end
 
+function ns.HidePanel()
+	if panel then panel:Hide() end
+end
+
+function ns.Select(name)
+	if not ns.CanLink(name) then return ns.HidePanel() end
+
+	if not linking then
+		selected = name
+	elseif name == linking or ns.LinkTo(linking, name) then
+		selected = linking
+		linking = nil
+	end
+
+	if not panel then CreatePanel() end
+	for _, box in ipairs(panel.numbers) do box:ClearFocus() end
+
+	panel:ClearAllPoints()
+	if not Dialog:IsShown() then
+		-- On the other half of the screen, to not cover the frame.
+		local x = ns.PointPosition(ns.frames[name], 'CENTER')
+		local side = x and x > UIParent:GetWidth() / 2 and 'LEFT' or 'RIGHT'
+		panel:SetPoint(side, UIParent, side, side == 'LEFT' and 250 or -250, 0)
+	elseif (Dialog:GetLeft() or WIDTH) >= WIDTH then
+		panel:SetPoint('TOPRIGHT', Dialog, 'TOPLEFT', -4, 0)
+	else
+		panel:SetPoint('TOPLEFT', Dialog, 'TOPRIGHT', 4, 0)
+	end
+	panel:Show()
+	ns.Refresh()
+end
+
 function ns.HookDialog()
 	hooksecurefunc(Dialog, 'AttachToSystemFrame', function(_, frame)
-		local name = frame:GetName()
-		if not name or not ns.frames[name] then
-			if panel then panel:Hide() end
-			return
-		end
-
-		if not linking then
-			selected = name
-		elseif name == linking or ns.LinkTo(linking, name) then
-			selected = linking
-			linking = nil
-		end
-
-		if not panel then CreatePanel() end
-		for _, box in ipairs(panel.numbers) do box:ClearFocus() end
-
-		panel:ClearAllPoints()
-		if (Dialog:GetLeft() or WIDTH) >= WIDTH then
-			panel:SetPoint('TOPRIGHT', Dialog, 'TOPLEFT', -4, 0)
-		else
-			panel:SetPoint('TOPLEFT', Dialog, 'TOPRIGHT', 4, 0)
-		end
-		panel:Show()
-		ns.Refresh()
+		if not ns.frames[frame:GetName() or ''] then ns.HidePanel() end
 	end)
-
-	Dialog:HookScript('OnHide', function()
-		linking = nil
-		if panel then panel:Hide() end
-		UpdateOverlays()
-	end)
+	Dialog:HookScript('OnHide', ns.HidePanel)
+	EditModeManagerFrame:HookScript('OnHide', ns.HidePanel) -- the dialog isn't open for the extras
 end

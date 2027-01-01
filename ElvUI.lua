@@ -1,4 +1,4 @@
-if not ElvUI then return end -- EditMode takes over
+if not ElvUI then return end
 
 local addonName = ...
 local E, _, _, P = unpack(ElvUI)
@@ -361,7 +361,7 @@ local function UnlinkText(name)
 end
 
 local function NotLinked()
-	return not (selected and GetParent(selected))
+	return not (selected and GetMover(selected) and GetParent(selected))
 end
 
 local linking -- the mover waiting for its parent to be clicked in Toggle Anchors
@@ -372,8 +372,7 @@ local function LinkStatus(name)
 	local link = E.db.iscAnchorLinks[name]
 	if link then return 'Anchored to '..DisplayName(link.parent) end
 
-	local count = 0
-	for _ in next, CollectLinked(name, {}) do count = count + 1 end
+	local count = CountTable(CollectLinked(name, {}))
 	return count > 0 and format('Group root (%d linked)', count) or ''
 end
 
@@ -709,8 +708,7 @@ E.Libs.AceGUI:RegisterWidgetType('iscAnchorPreview', function()
 end, 1)
 
 local function SortedByDisplayName(set)
-	local names = {}
-	for name in next, set do tinsert(names, name) end
+	local names = GetKeysArray(set)
 	sort(names, function(a, b) return DisplayName(a) < DisplayName(b) end)
 	return names
 end

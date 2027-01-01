@@ -1,8 +1,6 @@
-if ElvUI then return end
-
 local addonName, ns = ...
 
--- Edit Mode is only ever read and hooked, never called or written to. Anything an addon writes there
+-- Edit Mode is only ever read and hooked, apart from enabling two buttons. Any value an addon sets there
 -- taints it, and Blizzard then gets blocked from moving action bars in combat. So links are saved
 -- here, and frames are moved with the widget methods Edit Mode keeps as SetPointBase and
 -- ClearAllPointsBase.
@@ -10,21 +8,47 @@ local addonName, ns = ...
 local next, format, Round = next, format, Round
 local UIParent, InCombatLockdown, IsAltKeyDown = UIParent, InCombatLockdown, IsAltKeyDown
 local Manager = EditModeManagerFrame
+local E = ElvUI and ElvUI[1]
 
 ns.frames = {} -- [name] = Edit Mode system frame
 
 -- The active layout's data:
 -- links[child name] = { parent = frame name, point, relativePoint, x, y }
 -- positions[name] = { point, x, y }, for frames moved by this addon rather than by Edit Mode
-local layout = { links = {}, positions = {} }
+-- sizes[name] = { width, height } of linked frames as Edit Mode shows them
+local layout = { links = {}, positions = {}, sizes = {} }
 local activeStore, activeName
-local snapshot -- copy of it to go back to if Edit Mode's unsaved changes are discarded; nil without any
+local snapshot -- copy of it to go back to if unsaved changes are discarded; nil without any
+local editModeChanged -- whether Edit Mode has unsaved changes of its own, besides those made in the panel
 
 function ns.GetLinks() return layout.links end
 
 function ns.DisplayName(name)
 	local frame = ns.frames[name]
 	return frame and frame:GetSystemName() or name
+end
+
+-- ElvUI anchors the Blizzard frames it has movers for (chat, minimap, objectives) to its own
+-- holders or movers, and puts them back whenever they move. Moving those here as well would be a
+-- tug of war.
+local function IsPlacedByElvUI(frame)
+	if not E then return false end
+
+	local _, region = frame:GetPoint()
+	return DoesAncestryInclude(E.UIParent, region) or DoesAncestryInclude(frame.mover, region)
+end
+ns.IsPlacedByElvUI = IsPlacedByElvUI
+
+function ns.CanLink(name)
+	local frame = ns.frames[name]
+	frame = frame and frame.heldFrame or frame
+	if not frame or IsPlacedByElvUI(frame) then return false end
+
+	return not (E and DoesAncestryInclude(E.HiddenFrame, frame)) -- where ElvUI puts the frames it replaces
+end
+
+function ns.IsMoved(name)
+	return layout.links[name] ~= nil or layout.positions[name] ~= nil
 end
 
 function ns.CollectLinked(name, found)
@@ -46,10 +70,13 @@ function ns.IsLinked(name)
 	return false
 end
 
-function ns.GetGroup(name)
-	local root = name
-	while layout.links[root] do root = layout.links[root].parent end
+local function GetRoot(name)
+	while layout.links[name] do name = layout.links[name].parent end
+	return name
+end
 
+function ns.GetGroup(name)
+	local root = GetRoot(name)
 	return ns.CollectLinked(root, { [root] = true })
 end
 
@@ -66,24 +93,53 @@ end
 local function Scale(region)
 	return region:GetEffectiveScale() / UIParent:GetEffectiveScale()
 end
+ns.Scale = Scale
+
+-- How far across and up a region the point is, from 0 to 1.
+local function PointFractions(point)
+	return point:find('LEFT') and 0 or point:find('RIGHT') and 1 or 0.5,
+		point:find('BOTTOM') and 0 or point:find('TOP') and 1 or 0.5
+end
 
 local function RegionPoint(region, point)
 	local x, y, width, height = region:GetRect()
 	if not x then return end
 
-	if point:find('RIGHT') then x = x + width elseif not point:find('LEFT') then x = x + width / 2 end
-	if point:find('TOP') then y = y + height elseif not point:find('BOTTOM') then y = y + height / 2 end
-
+	local across, up = PointFractions(point)
 	local scale = Scale(region)
-	return x * scale, y * scale
+	return (x + width * across) * scale, (y + height * up) * scale
+end
+
+local function IsShownInEditMode(frame)
+	return Manager:IsEditModeActive() and frame.Selection:IsShown()
+end
+
+local function SaveSize(name)
+	local frame = ns.frames[name]
+	if frame and IsShownInEditMode(frame) then
+		local width, height = frame:GetSize()
+		layout.sizes[name] = { width = width, height = height }
+	end
 end
 
 -- Uses Edit Mode's selection box, since some frames are larger than what they show.
+-- Outside Edit Mode this is where the point would be at the size the frame has there: the party
+-- frame shrinks to nothing without a party, and would pull everything linked to it along.
 function ns.PointPosition(frame, point)
 	local x, y = RegionPoint(frame.Selection, point)
-	if x then return x, y end
+	if not x then x, y = RegionPoint(frame, point) end
 
-	return RegionPoint(frame, point)
+	local size, anchor = layout.sizes[frame:GetName()], frame:GetPoint()
+	if x and size and anchor and not IsShownInEditMode(frame) then
+		local across, up = PointFractions(point)
+		local anchorAcross, anchorUp = PointFractions(anchor)
+		local width, height = frame:GetSize()
+		local scale = Scale(frame)
+		x = x + (size.width - width) * (across - anchorAcross) * scale
+		y = y + (size.height - height) * (up - anchorUp) * scale
+	end
+
+	return x, y
 end
 
 function ns.PointDistance(frame, parent, point, relativePoint)
@@ -115,16 +171,24 @@ function ns.FacingPoints(frame, parent)
 end
 
 local function Pin(frame, point, relativePoint, x, y)
+	if IsPlacedByElvUI(frame) then return end
+
 	local scale = Scale(frame)
 	frame:ClearAllPointsBase()
 	frame:SetPointBase(point, UIParent, relativePoint, x / scale, y / scale)
 end
 
+-- The corner that has to stay put when the frame's members come and go, for the frames that have one.
+local function FixedCorner(frame)
+	return frame.alwaysUseTopLeftAnchor and 'TOPLEFT' or frame.alwaysUseTopRightAnchor and 'TOPRIGHT'
+end
+
 -- Moves the frame so that the given point of its selection box ends up at x, y.
 local function Place(frame, point, x, y)
 	local shownX, shownY = ns.PointPosition(frame, point)
-	local frameX, frameY = RegionPoint(frame, point)
-	if frameX then Pin(frame, point, 'BOTTOMLEFT', x + frameX - shownX, y + frameY - shownY) end
+	local anchor = FixedCorner(frame) or point
+	local frameX, frameY = RegionPoint(frame, anchor)
+	if frameX then Pin(frame, anchor, 'BOTTOMLEFT', x + frameX - shownX, y + frameY - shownY) end
 end
 
 local function SavePosition(frame)
@@ -133,8 +197,11 @@ local function SavePosition(frame)
 
 	-- Measured from the nearest screen edges, so it holds when the resolution changes.
 	local width, height = UIParent:GetSize()
-	local point = y >= height / 2 and 'TOP' or 'BOTTOM'
-	if x >= width * 2 / 3 then point = point..'RIGHT' elseif x <= width / 3 then point = point..'LEFT' end
+	local point = FixedCorner(frame)
+	if not point then
+		point = y >= height / 2 and 'TOP' or 'BOTTOM'
+		if x >= width * 2 / 3 then point = point..'RIGHT' elseif x <= width / 3 then point = point..'LEFT' end
+	end
 
 	x, y = RegionPoint(frame, point)
 	local screenX, screenY = RegionPoint(UIParent, point)
@@ -146,14 +213,18 @@ local function RestorePosition(name)
 	if frame and position then Pin(frame, position.point, position.point, position.x, position.y) end
 end
 
+function ns.PinInPlace(frame)
+	SavePosition(frame)
+	RestorePosition(frame:GetName())
+end
+
 -- Edit Mode can have snapped the root to a frame that is linked, and placing that one would then
 -- move the root away from its own group, or in circles if it is in the same group.
 local function ReleaseRoot(root)
 	local _, relativeTo = root:GetPoint()
 	while relativeTo and relativeTo ~= UIParent do
 		if layout.links[relativeTo:GetName() or ''] then
-			SavePosition(root)
-			RestorePosition(root:GetName())
+			ns.PinInPlace(root)
 			return
 		end
 		_, relativeTo = relativeTo:GetPoint()
@@ -184,30 +255,54 @@ function ns.Apply()
 	if dragged then return end
 	if InCombatLockdown() then
 		waitingForCombat = true
+		ns.HoldTargets()
 		return
 	end
 
+	for child, link in next, layout.links do
+		SaveSize(child)
+		SaveSize(link.parent)
+	end
+	ns.ReleaseTargets()
 	for name in next, layout.positions do RestorePosition(name) end
 	for name in next, ns.GetRoots() do
 		if ns.frames[name] then ReleaseRoot(ns.frames[name]) end
 		PlaceChildren(name)
 	end
+	ns.HoldTargets()
 
 	ns.Refresh()
 end
 
 -- Waits a frame, because Edit Mode reads positions back right after setting them.
 local function QueueApply()
-	if queued or waitingForCombat or not (next(layout.links) or next(layout.positions)) then return end
+	if queued then return end
 
 	queued = true
 	C_Timer.After(0, ns.Apply)
+end
+
+local function TakeSnapshot()
+	if activeStore and not snapshot then snapshot = CopyTable(layout) end
+end
+
+-- Edit Mode doesn't know about changes made in the panel. Its buttons save and revert without
+-- checking for changes of its own, so enabling them is enough.
+local function EnableButtons()
+	Manager.SaveChangesButton:SetEnabled(true)
+	Manager.RevertAllChangesButton:SetEnabled(true)
+end
+
+function ns.BeforePanelChange()
+	TakeSnapshot()
+	EnableButtons()
 end
 
 function ns.SetLink(name, point, relativePoint, parentName)
 	local link = CreateLink(ns.frames[name], ns.frames[parentName], point, relativePoint)
 	if not link then return end
 
+	ns.BeforePanelChange()
 	layout.links[name] = link
 	layout.positions[name] = nil
 	ns.Apply()
@@ -226,6 +321,7 @@ end
 
 -- The root has no link of its own, so unlinking it breaks up the whole group.
 function ns.Unlink(name)
+	ns.BeforePanelChange()
 	local names = layout.links[name] and { [name] = true } or ns.CollectLinked(name, {})
 	for child in next, names do
 		layout.links[child] = nil
@@ -235,6 +331,7 @@ function ns.Unlink(name)
 end
 
 function ns.ShiftLink(name, x, y)
+	ns.BeforePanelChange()
 	local link = layout.links[name]
 	link.x, link.y = Round(link.x + x), Round(link.y + y)
 	ns.Apply()
@@ -262,6 +359,7 @@ local function OnMoved(frame, alone)
 
 	if not link then
 		layout.positions[name] = nil
+		if frame.heldFrame then SavePosition(frame) end -- Edit Mode doesn't save these
 	elseif not alone then
 		local child = frame
 		while link do
@@ -289,7 +387,7 @@ local function OnDragStart(frame)
 	for name in next, ns.GetGroup(frame:GetName()) do
 		local member = ns.frames[name]
 		local memberX, memberY
-		if member and member ~= frame then memberX, memberY = RegionPoint(member, 'BOTTOMLEFT') end
+		if member and member ~= frame and not IsPlacedByElvUI(member) then memberX, memberY = RegionPoint(member, 'BOTTOMLEFT') end
 		if memberX then
 			local scale = Scale(member)
 			member:ClearAllPointsBase()
@@ -342,14 +440,19 @@ local function LoadLayout()
 
 	activeStore, activeName = GetStore(info.layoutType), info.layoutName
 	layout = activeStore[activeName] or { links = {}, positions = {} }
+	layout.sizes = layout.sizes or {}
 	activeStore[activeName] = layout
 	QueueApply()
 	ns.Refresh()
 end
 
+local function ForgetSnapshot()
+	snapshot, editModeChanged = nil, nil
+end
+
 local function RestoreSnapshot()
 	if snapshot then activeStore[activeName] = snapshot end
-	snapshot = nil
+	ForgetSnapshot()
 end
 
 local function HookManager()
@@ -357,19 +460,23 @@ local function HookManager()
 
 	-- Edit Mode reports a change before the hooks above act on it, so this is the state before it.
 	hooksecurefunc(Manager, 'SetHasActiveChanges', function(_, active)
-		if active and activeStore and not snapshot then snapshot = CopyTable(layout) end
+		if Manager.layoutApplyInProgress then return end
+
+		if active then TakeSnapshot() end
+		editModeChanged = active
 	end)
 
-	-- Also runs inside UpdateLayoutInfo, which still needs the snapshot. SaveLayouts itself is too
-	-- late to hook: saving can close Edit Mode before it returns.
-	hooksecurefunc(Manager, 'ClearActiveChangesFlags', function()
-		if not Manager.layoutApplyInProgress then snapshot = nil end
-	end)
+	-- The first step of saving. Any later is too late: saving runs UpdateLayoutInfo before it returns,
+	-- and a snapshot that still exists then would undo the links being saved.
+	hooksecurefunc(Manager, 'PrepareSystemsForSave', ForgetSnapshot)
 
-	-- Runs when changes are reverted, Edit Mode closes and the layout switches.
+	-- Runs when changes are reverted, Edit Mode closes and the layout switches. The last two only
+	-- warn about Edit Mode's own changes, so without any of those the panel's changes are kept.
 	hooksecurefunc(Manager, 'UpdateLayoutInfo', function()
 		dragged = nil
-		RestoreSnapshot()
+		local info = Manager:GetActiveLayoutInfo()
+		local isRevert = Manager:IsEditModeActive() and info and info.layoutName == activeName
+		if editModeChanged or isRevert then RestoreSnapshot() else ForgetSnapshot() end
 		LoadLayout()
 	end)
 
@@ -377,17 +484,27 @@ local function HookManager()
 		local name = frame:GetName()
 		if not name or not snapshot then return end
 
-		if not Manager:HasActiveChanges() then
-			RestoreSnapshot()
-			LoadLayout()
-			return
-		end
-
 		local link, position = snapshot.links[name], snapshot.positions[name]
 		if not (link and ns.CollectLinked(name, {})[link.parent]) then
 			layout.links[name] = link and CopyTable(link)
 		end
 		layout.positions[name] = not layout.links[name] and position and CopyTable(position) or nil
+
+		-- Dragging the frame moved its whole group, and with it the root.
+		local root = GetRoot(name)
+		local rootFrame = ns.frames[root]
+		if root ~= name and rootFrame and not rootFrame:HasActiveChanges() then
+			position = snapshot.positions[root]
+			layout.positions[root] = position and CopyTable(position)
+		end
+
+		if not editModeChanged then
+			if tCompare(layout.links, snapshot.links, 2) and tCompare(layout.positions, snapshot.positions, 2) then
+				ForgetSnapshot()
+			else
+				EnableButtons()
+			end
+		end
 		ns.Apply()
 	end)
 
@@ -431,6 +548,7 @@ events:SetScript('OnEvent', function(_, event, name)
 		iscAnchorCharDB = iscAnchorCharDB or {}
 		HookManager()
 		for _, frame in next, Manager.registeredSystemFrames do RegisterFrame(frame) end
+		ns.CreateExtras(RegisterFrame, QueueApply)
 		ns.HookDialog()
 		LoadLayout()
 	elseif event ~= 'PLAYER_REGEN_ENABLED' then
